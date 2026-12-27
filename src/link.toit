@@ -172,5 +172,6 @@ class PacketConnection_:
         writing_.do: writer_.write bytes
     if failure: throw (ConnectionError "WRITE_FAILED" failure)
 
+  /** Closes the link. Doesn't throw, so that it can be owned by a state. */
   close -> none:
-    link.close
+    critical-do --no-respect-deadline: retry-out-of-memory_: link.close

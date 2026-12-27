@@ -10,6 +10,8 @@ Programs that only import the `mqtt.broker` library don't contain any code for M
 
 import io
 import log
+import statemachine show State
+
 import .authentication
 import .broker as v3
 import .broker-state_
@@ -81,13 +83,11 @@ class Broker extends v3.Broker:
         --wire_=(NegotiatingWire_ --max-packet-size=limits.packet-bytes)
         --shared_=SharedSubscriptions
 
-  /** See $super. */
-  start -> none:
-    super
-    task --background::
+  run-background_ state/State -> none:
+    state.run --background::
       // After any other failure the storage has failed, and the broker has stopped.
       while is-memory-error_ (catch: while state_.wait-expired: expire-sessions):
-        catch: tasks_.pause (Duration --s=1)
+        catch: sleep --ms=1_000
 
   /**
   Variant of $(super topic payload).

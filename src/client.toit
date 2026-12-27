@@ -5,7 +5,7 @@
 import io
 import log
 import tls
-import .client-state_
+import .client-machine_
 import .completion_
 import .errors
 import .link
@@ -22,7 +22,7 @@ export Message Receipt Completion_
 /**
 A bounded MQTT 3.1.1 client with one owner for its lifetime and session.
 
-Start creates the owner task. Observe terminal failure through wait-closed, an
+Start creates the first task. Observe terminal failure through wait-closed, an
   operation receipt, or receive. Transient connection failures keep accepted
   operations pending. Application code never runs on the protocol reader.
 */
@@ -31,7 +31,7 @@ class Client:
   options_/SessionOptions
   retry_/RetryPolicy
   wire_/Wire
-  state_/ClientState_
+  state_/ClientMachine_
   timeout_/Duration
   max-subscriptions_/int
   /** The $SubscribePacket for each filter that the application wants to be subscribed to. */
@@ -50,11 +50,6 @@ class Client:
     message with QoS 2, then the broker would ignore a new message with the same identifier.
   */
   next-id_/int := 1 + (random 0xffff)
-  started_/bool := false
-  owner_/Task? := null
-  reader_/Task? := null
-  connection_/PacketConnection_? := null
-  connected-since_/int? := null
   dropped-messages_/int := 0
   logger_/log.Logger
   /**
@@ -112,7 +107,7 @@ class Client:
     retry_ = retry
     logger_ = logger.with-name "mqtt"
     this.wire_ = wire_ or (Wire --max-packet-size=max-packet-size --skips-large-messages)
-    state_ = ClientState_ options.max-pending max-pending-bytes max-incoming max-incoming-bytes
+    state_ = ClientMachine_ options.max-pending max-pending-bytes max-incoming max-incoming-bytes
     timeout_ = io-timeout
     max-subscriptions_ = max-subscriptions
     // Reject invalid CONNECT options before starting any background work.
@@ -160,13 +155,9 @@ class Client:
   dropped-messages -> int:
     return dropped-messages_
 
-  /** Starts the lifetime owner. Call exactly once. */
+  /** Starts to connect. Call exactly once. */
   start -> none:
-    if started_: throw "ALREADY_STARTED"
-    // In this order, so that the client can still be started or closed if there isn't
-    // enough memory for the task.
-    owner_ = task --background:: run_
-    started_ = true
+    state_.begin this
 
   /** Waits for an online connection, or throws if the client stops. */
   wait-connected -> none:
@@ -191,21 +182,12 @@ class Client:
   Can be called from a canceled task, for example in a finally clause.
   */
   close --force/bool=false -> none:
-    // Monitor calls throw in a canceled task. Without the critical section, the
-    // owner task would keep running, and reconnecting, forever.
+    // Events throw in a canceled task. Without the critical section, the client would keep
+    // running, and reconnecting, forever.
     critical-do --no-respect-deadline:
-      state_.request-close
-      if not started_:
-        started_ = true
-        state_.finish
-        return
-      if owner_ and (force or not connected-since_): owner_.cancel
-      if identical Task.current owner_ or identical Task.current reader_: return
-      if not force:
-        deadline := Time.monotonic-us + timeout_.in-us
-        if state_.lifetime.wait-done --deadline=deadline: return
-        if owner_: owner_.cancel
-      state_.lifetime.wait-done
+      state_.close --force=force
+      // Closing takes at most as long as the I/O timeout.
+      if not identical Task.current state_.worker: state_.lifetime.wait-done
 
   /**
   Accepts a publish, blocking only for bounded admission capacity.
@@ -294,7 +276,7 @@ class Client:
     return state_.receive
 
   check-started_:
-    if not started_: throw "NOT_STARTED"
+    if state_.is-created: throw "NOT_STARTED"
 
   check-size_ size/int:
     if size > wire_.max-packet-size: throw (CapacityError "packet bytes")
@@ -341,68 +323,12 @@ class Client:
   /** Tells the broker why we close the connection. The $failure is the reason. */
   report-failure_ connection/PacketConnection_ failure/any -> none:
 
-  run_:
-    terminal/any := null
-    // Also runs when close cancels a connecting or sleeping owner.
-    // Without 'finish', other tasks would wait for this client forever.
-    defer: critical-do --no-respect-deadline:
-      retry-out-of-memory_: release-connection_
-      retry-out-of-memory_: state_.finish --failure=terminal
-      pending_.clear
-      subscriptions_.clear
-      resend_.clear
-      unsent_ = null
-      owner_ = null
-    // Nobody catches an exception of this task. It would end the program.
-    failure := catch: terminal = run-attempts_
-    if failure: terminal = failure
-    if terminal: retry-out-of-memory_: logger_.error "client failed" --tags={"error": terminal}
-
-  /** Connects until the client is closed. Returns the failure if it can't connect anymore. */
-  run-attempts_ -> any:
-    attempt := 0
-    while not state_.stopping:
-      failure := catch:
-        state_.begin-attempt
-        connect-and-run_
-      if state_.stopping: break
-      if connected-since_ and Time.monotonic-us - connected-since_ >= retry_.stable-after.in-us:
-        attempt = 0
-      connected-since_ = null
-      delay/Duration? := null
-      bookkeeping-failure := retry-out-of-memory_:
-        // Closing the connection releases memory, and accepted operations stay pending.
-        if is-memory-error_ failure: failure = ConnectionError "OUT_OF_MEMORY" failure
-        if not failure: failure = ConnectionError "CONNECTION_CLOSED" null
-        state_.record-failure failure
-        delay = retry_.delay failure attempt
-      if bookkeeping-failure: return bookkeeping-failure
-      attempt++
-      if not delay: return failure
-      retry-out-of-memory_: logger_.warn "not connected" --tags={"error": failure, "retry-in": delay}
-      retry-out-of-memory_: sleep delay
-    return null
-
-  connect-and-run_:
-    defer: critical-do --no-respect-deadline:
-      retry-out-of-memory_: release-connection_
-    connection := open-connection_
-    defer: | is-exception exception |
-      if is-exception: report-failure_ connection exception.value
-
-    request := connect-packet_
-    ack := handshake_ connection request
-    keep-alive := accept-connack_ ack
-    if request.clean-session and ack.session-present: throw (ProtocolError "unexpected session")
-    if state_.stopping: return
-
-    connected-since_ = Time.monotonic-us
-    prepare-session_ --had-session=ack.session-present
-    start-reader_ connection state_.connect
-    state_.set-online
-    retry-out-of-memory_: logger_.info "connected" --tags={"session-present": ack.session-present}
-    exchange-packets_ connection (KeepAlive_ keep-alive connected-since_)
-    connection.write DisconnectPacket
+  /** Called when the client is closed. */
+  forget-session_ -> none:
+    pending_.clear
+    subscriptions_.clear
+    resend_.clear
+    unsent_ = null
 
   open-connection_ -> PacketConnection_:
     link/Link? := null
@@ -413,9 +339,17 @@ class Client:
       with-timeout timeout_: link = connector_.open
     if failure: throw (ConnectionError "CONNECT_FAILED" failure)
     connection := PacketConnection_ link wire_ --write-timeout=timeout_
-    connection_ = connection
     link = null  // Now owned by the connection.
     return connection
+
+  /** Connects to the broker. Returns the keep-alive interval of this connection. */
+  open-session_ connection/PacketConnection_ -> Duration:
+    request := connect-packet_
+    ack := handshake_ connection request
+    keep-alive := accept-connack_ ack
+    if request.clean-session and ack.session-present: throw (ProtocolError "unexpected session")
+    prepare-session_ --had-session=ack.session-present
+    return keep-alive
 
   handshake_ connection/PacketConnection_ request/ConnectPacket -> ConnAckPacket:
     response/Packet? := null
@@ -432,19 +366,14 @@ class Client:
     if not response: throw (ConnectionError "CONNECTION_CLOSED" null)
     return response as ConnAckPacket
 
-  /** The main loop of the owner while there is a connection. Returns when the client is closed. */
-  exchange-packets_ connection/PacketConnection_ keepalive/KeepAlive_ -> none:
-    while not state_.stopping:
+  /** The main loop while there is a connection. Returns when the client is closed. */
+  exchange-packets_ connected/Connected_ keepalive/KeepAlive_ -> none:
+    connection := connected.connection
+    while not (connected.event: connected.is-closing):
       // A large message needs some time, but shows that the broker is there.
-      keepalive.read (max state_.last-progress connection.last-read)
-      if state_.paused and keepalive.is-stalled Time.monotonic-us:
-        stalled := CapacityError "incoming messages"
-        // If this already happened, and the application still hasn't taken a message, then
-        // it probably waits for an operation whose acknowledgment is behind the unread
-        // messages. Another connection would not help. This error ends the lifetime.
-        if state_.record-stall: throw stalled
-        throw (ConnectionError "CONSUMER_STALLED" stalled)
-      if keepalive.ping-expired Time.monotonic-us:
+      keepalive.read (max connected.last-progress connection.last-read)
+      // The answer to a ping can be behind unread messages.
+      if keepalive.ping-expired Time.monotonic-us and not (connected.event: connected.is-paused):
         throw (ConnectionError "PING_TIMEOUT" null)
       if keepalive.ping-due Time.monotonic-us:
         connection.write PingReqPacket
@@ -459,8 +388,8 @@ class Client:
         keepalive.wrote Time.monotonic-us
         continue
 
-      event := state_.next
-          --deadline=(keepalive.next-deadline --paused=state_.paused)
+      event := connected.next
+          --deadline=keepalive.next-deadline
           --operations=(not unsent_)
           --publishes=(resend_.is-empty and in-flight_ < receive-maximum_)
       if event is Operation_:
@@ -471,26 +400,7 @@ class Client:
         if not received.packet: throw (ConnectionError "CONNECTION_CLOSED" null)
         if handle-packet_ received.packet connection keepalive:
           keepalive.wrote Time.monotonic-us
-
-  start-reader_ connection/PacketConnection_ generation/int:
-    reader_ = task --background::
-      while not Task.current.is-canceled:
-        packet/Packet? := null
-        failure := catch: packet = connection.read
-        if Task.current.is-canceled: break
-        // The owner waits for this event.
-        retry-out-of-memory_:
-          state_.received (PacketEvent_ generation packet --failure=failure)
-        if failure or not packet: break
-
-  release-connection_:
-    state_.disconnect
-    if reader_:
-      reader_.cancel
-      reader_ = null
-    if connection_:
-      connection_.close
-      connection_ = null
+    connection.write DisconnectPacket
 
   allocate-id_ -> int:
     0xffff.repeat:

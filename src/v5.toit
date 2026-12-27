@@ -20,7 +20,7 @@ import log
 import tls
 import .authentication
 import .client as v3
-import .client-state_ as v3
+import .client-machine_ as v3
 import .completion_
 import .errors
 import .last-will as v3
@@ -350,7 +350,7 @@ class Client extends v3.Client:
     expiry := Properties.to-seconds options.session-expiry
     properties := Properties.from-map {
       Properties.SESSION-EXPIRY: expiry == 0 ? null : expiry,
-      Properties.RECEIVE-MAXIMUM: min v3.ClientState_.MAX-UNRELEASED max-incoming_,
+      Properties.RECEIVE-MAXIMUM: min v3.ClientMachine_.MAX-UNRELEASED max-incoming_,
       Properties.MAXIMUM-PACKET-SIZE: wire_.max-packet-size,
       Properties.TOPIC-ALIAS-MAXIMUM: max-topic-aliases_ == 0 ? null : max-topic-aliases_,
       Properties.USER-PROPERTY: options.user-properties.is-empty ? null : options.user-properties,
