@@ -1,1 +1,6 @@
 sdk: ^2.0.1-pre.123
+prefixes:
+  statemachine: statemachine
+packages:
+  statemachine:
+    path: third_party/statemachine

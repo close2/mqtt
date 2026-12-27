@@ -1,6 +1,10 @@
 sdk: ^2.0.1-pre.123
 prefixes:
-  mqtt: ..
+  mqtt: mqtt-statemachine
 packages:
-  ..:
+  mqtt-statemachine:
     path: ..
+    prefixes:
+      statemachine: statemachine
+  statemachine:
+    path: ../third_party/statemachine
