@@ -29,45 +29,57 @@ them at once, and a region can't be removed before its outer state ends. So `Bro
 
 ## What is worse
 
-64-bit host, `-O2`:
+64-bit host, `-O2`, SDK built from master at f11379eea9. "First" is this branch with version 1.0.0 of the package (and
+two fixes), "now" is with the [improved copy](../third_party/statemachine):
 
-| | `monitor` | `statemachine` |
-|---|---|---|
-| Lines of code (client, broker, and what they need) | 1,515 | 1,655 |
-| Program: client | 78.8 KB | 86.1 KB |
-| Program: broker | 62.4 KB | 66.4 KB |
-| Program: client for MQTT 5 | 85.1 KB | 92.4 KB |
-| Program: broker for MQTT 5 | 72.1 KB | 76.4 KB |
-| Memory: client that isn't started | 1.2 KB | 1.0 KB |
-| Memory: connected client, with its side in the broker | 11.8 KB | 16.0 KB |
-| Publish with QoS 1, and receive it again | 0.30 to 0.32 ms | 0.37 to 0.39 ms |
-| Lose the connection, connect again, and publish | 0.43 to 0.47 ms | 0.70 to 0.78 ms |
+| | `monitor` | First | Now |
+|---|---|---|---|
+| Lines of code (client, broker, and what they need) | 1,515 | 1,655 | 1,649 |
+| Program: client | 78.9 KB | 86.1 KB | 87.6 KB |
+| Program: broker | 62.6 KB | 66.4 KB | 67.5 KB |
+| Program: client for MQTT 5 | 85.2 KB | 92.4 KB | 93.9 KB |
+| Program: broker for MQTT 5 | 72.3 KB | 76.4 KB | 77.5 KB |
+| Memory: client that isn't started | 1.2 KB | 1.0 KB | 1.1 KB |
+| Memory: connected client, with its side in the broker | 12.9 KB | 19.4 KB | 14.6 KB |
+| Publish with QoS 1, and receive it again | 0.30 ms | 0.37 ms | 0.36 ms |
+| Lose the connection, connect again, and publish | 0.41 ms | 0.70 ms | 0.61 ms |
 
-Programs are stripped snapshots. The connections are in memory, without a network.
+Programs are stripped snapshots, compiled with a development SDK. The connections are in memory, without a network.
+Times are the best of 9 runs.
 
-- **A full heap can end the program.** The package needs memory to end a task, to fire a timer, and to change a
-  state. A stress test fills the heap again and again, with 8 seeds and 20 rounds each:
+With the compiler of the branch `devirtualize` (which contains toitlang/toit#3849), both versions get faster by about the
+same factor: 0.28 and 0.34 ms for QoS 1, 0.39 and 0.58 ms for connecting again. The memory is the same.
 
-  | | `monitor` | `statemachine` |
-  |---|---|---|
-  | Client | all seeds finish | all 8 seeds end the program |
-  | Broker | all seeds finish, no lost connection slots | 2 seeds hang, 4 of the others lose slots (8 in total) |
+**Two machines can block each other** if each calls the other one in an event. With one monitor that can't happen. The
+broker only avoids it by a rule: a connection may call the broker, but not the other way round.
 
-  In a much longer run (12,800 rounds) the broker of the original failed twice, too. I tried to repeat failed steps in the
-  package: that fixed the broker in 160 rounds, but not the client. It isn't part of this branch.
-- **Two machines can block each other** if each calls the other one in an event. With one monitor that can't
-  happen. The broker only avoids it by a rule: a connection may call the broker, but not the other way round.
+## A full heap
 
-## Problems of the package
+A stress test fills the heap again and again, with 20 rounds for each run:
 
-The first two are fixed in the [copy](../third_party/statemachine) in this branch, in one commit each:
+| | `monitor` | First | Now |
+|---|---|---|---|
+| Client | all runs finish | all 8 runs end the program | more than 1,000 runs finish |
+| Broker | all runs finish | 2 of 8 runs hang, 4 lose connection slots | 12 runs finish, nothing is lost |
 
-1. **Deadlock:** if a state is left while its task waits in `await`, then both wait for each other forever. The
-   first test with a pending `receive` or `publish` found it.
-2. `run` had no `--background`. Every program that forgets to close the client would keep running.
-3. `await` has no deadline. The client uses a timer that only wakes it.
-4. `own` closes something once. If `close` throws, then the caller of an unrelated event gets the exception.
-5. A region can't be removed.
+The package needs memory to end a task, to fire a timer, and to change a state. If one of these steps failed, then nobody
+could repeat it from the outside. Now the package does that itself.
+
+## Changes of the package
+
+The first two have their own PRs in the repository of the package. The others are in its branch `full-heap`.
+
+1. A state can be left while its task waits in `await`. Before, both waited for each other forever.
+2. `run --background`. Otherwise a program that forgets to close the client never ends.
+3. It keeps working when the memory runs out for a while. It repeats its own steps. If `enter` fails, then it ends what
+   `enter` has added, and calls it again.
+4. `failed` of a state handles the exceptions of `enter`, `run` and `after`, also those of the inner states.
+5. `await --deadline`, instead of a timer that only wakes the task.
+6. A timer doesn't need a new task if there are no other timers.
+
+This makes changing a state slower (2.4 instead of 1.7 µs), and a machine larger (120 instead of 86 bytes).
+
+Still open: a region can't be removed.
 
 ## Compared to the syntax
 
@@ -83,6 +95,7 @@ There is no MQTT client with the rejected `statemachine` syntax, so this is only
 
 ## Conclusion
 
-The states make the lifetime of the client and the broker easier to follow. But most of the
-code isn't about states. For this package, I would keep the monitors: the program is smaller, needs
-less memory for each connection, and copes much better with a full heap.
+The states make the lifetime of the client and the broker easier to follow, and with the changes of the package this
+version is as stable as the original in the stress tests. But it is still larger and slower, since most of the code isn't
+about states. For this package I would keep the monitors. For a program with more states, and less traffic, the
+package is a good choice.

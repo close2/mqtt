@@ -36,22 +36,6 @@ class CapacityError extends MqttError:
     super "CAPACITY_EXCEEDED" --cause=resource
 
 /**
-Runs the $code of a task. Calls $on-failure with its exception, if there is one.
-
-Nobody catches an exception of a task. It would end the program. If there isn't enough memory,
-  then even 'catch' can throw.
-*/
-guard-task_ code/Lambda [on-failure] -> none:
-  failure/any := "OUT_OF_MEMORY"
-  is-started := false
-  retry-out-of-memory_:
-    // Not again after a failure, since it might have done something already.
-    if not is-started:
-      is-started = true
-      failure = catch: code.call
-  if failure: retry-out-of-memory_: on-failure.call failure
-
-/**
 Whether the $failure is a failed allocation.
 
 Running out of memory is often temporary. For example, a TLS handshake needs a lot of

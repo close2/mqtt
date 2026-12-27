@@ -211,12 +211,6 @@ abstract class ClientState_ extends State:
   check-failure -> none:
   check-open -> none: if is-closing: throw (MqttError "CLIENT_CLOSED")
 
-/** Runs the $code in a task of the $state. Closes the client if there isn't enough memory for the task. */
-run-or-close_ state/State code/Lambda -> none:
-  failure := retry-out-of-memory_:
-    state.run --background:: guard-task_ code: state.become (Closed_ it)
-  if failure: state.become (Closed_ failure)
-
 class Created_ extends ClientState_:
   name: return "created"
   begin client/Client: become (Connecting_ (Running_ client))
@@ -228,6 +222,12 @@ class Running_ extends State:
   constructor .client:
 
   leave: client.forget-session_
+
+  /** Also called for failures of the inner states. */
+  failed exception/any -> bool:
+    // Leaving the state releases memory, and accepted operations stay pending.
+    become (is-memory-error_ exception ? (Waiting_ this (Duration --ms=100) --attempt=0) : (Closed_ exception))
+    return true
 
   /** Leaves the $state because of a $failure. Connects again after some time if that makes sense. */
   try-again state/State failure/any --attempt/int -> none:
@@ -255,9 +255,7 @@ class Waiting_ extends ClientState_:
   close --force/bool: become (Closed_ null)
 
   enter:
-    failure := retry-out-of-memory_:
-      after --us=delay.in-us:: become (Connecting_ outer --attempt=attempt)
-    if failure: become (Closed_ failure)
+    after --us=delay.in-us:: become (Connecting_ outer --attempt=attempt)
 
 class Connecting_ extends ClientState_:
   outer/Running_
@@ -266,7 +264,7 @@ class Connecting_ extends ClientState_:
   name: return "connecting"
   close --force/bool: become (Closed_ null)
 
-  enter: run-or-close_ this:: connect_
+  enter: run --background:: connect_
 
   connect_ -> none:
     (machine as ClientMachine_).worker = Task.current
@@ -301,19 +299,13 @@ class Connected_ extends State:
   failure_/any := null
   /** Either $Reading_ or $Paused_. */
   reader_/Region? := null
-  /** Wakes the owner when it has to do something. */
-  timer_/Timeout? := null
-  wakeup-at_/int? := null
 
   constructor .outer .connection --.keep-alive --.attempt: own connection
 
   enter:
     last-progress = Time.monotonic-us
-    failure := retry-out-of-memory_:
-      if not reader_: reader_ = region Reading_
-      if not timer_: timer_ = after:: wakeup-at_ = null
-    if failure: become (Closed_ failure)
-    else: run-or-close_ this:: read_
+    reader_ = region Reading_
+    run --background:: read_
 
   /**
   The broker didn't get an acknowledgment for the packets that weren't handled yet, and sends
@@ -344,17 +336,26 @@ class Connected_ extends State:
       // Waiting would not help.
       message := received.packet as PublishPacket
       received = PacketEvent_ (SkippedMessagePacket --qos=message.qos --packet-id=message.packet-id)
-    event:
+    is-done := event:
       last-progress = Time.monotonic-us
-      if received.is-message and not root.has-room_ received and not is-paused:
-        reader_.current.become (Paused_ this)
+      if is-closing: true
+      else if has-room_ received:
+        add_ received
+        true
+      else:
+        if received.is-message and not is-paused: reader_.current.become (Paused_ this)
+        false
+    if is-done: return
     event:
       await: is-closing or has-room_ received
       if is-closing: return
-      packets_.add received
-      if received.is-message: root.charge_ received
-      else: control-events_++
+      add_ received
       if is-paused: reader_.current.become Reading_
+
+  add_ received/PacketEvent_ -> none:
+    packets_.add received
+    if received.is-message: root_.charge_ received
+    else: control-events_++
 
   has-room_ received/PacketEvent_ -> bool:
     return received.is-message ? root_.has-room_ received : control-events_ < MAX-CONTROL-EVENTS_
@@ -382,7 +383,7 @@ class Connected_ extends State:
     root_.worker = Task.current
     client := outer.client
     retry-out-of-memory_: client.logger_.info "connected"
-    failure := catch:
+    failure := catch --unwind=(: it == "STATE_CHANGED"):
       defer: | is-exception exception |
         if is-exception: client.report-failure_ connection exception.value
       client.exchange-packets_ this (KeepAlive_ keep-alive since)
@@ -405,11 +406,8 @@ class Connected_ extends State:
   A message is in the inbox when this method returns.
   */
   next --deadline/int? --operations/bool --publishes/bool -> any:
-    if deadline and (not wakeup-at_ or deadline < wakeup-at_):
-      timer_.restart --us=(max 0 (deadline - Time.monotonic-us))
-      wakeup-at_ = deadline
     return event:
-      await: is-closing or failure_ or (deadline and not wakeup-at_) or has-event_ operations publishes
+      await --deadline=deadline: is-closing or failure_ or has-event_ operations publishes
       if is-closing: return null
       if failure_: throw failure_
       take-event_ operations publishes
@@ -459,8 +457,9 @@ class Paused_ extends State:
 
   enter:
     if connected.keep-alive.is-zero: return
-    retry-out-of-memory_:
-      timer_ = after --us=connected.keep-alive.in-us:: connected.stalled
+    timer_ = after --us=connected.keep-alive.in-us:: connected.stalled
+
+  failed exception/any -> bool: return connected.failed exception
 
   message-taken: if timer_: timer_.restart --us=connected.keep-alive.in-us
 
@@ -472,7 +471,7 @@ class Online_ extends ClientState_:
   message-taken: outer.message-taken
 
   // Not in the outer state, so that the client is online when the owner calls it.
-  enter: run-or-close_ outer:: outer.own_
+  enter: outer.run --background:: outer.own_
 
 /** The owner still has to tell the broker that the client disconnects. */
 class Closing_ extends ClientState_:
@@ -482,10 +481,11 @@ class Closing_ extends ClientState_:
   is-closing: return true
   close --force/bool: if force: become (Closed_ null)
 
-  enter:
-    failure := retry-out-of-memory_:
-      after --us=outer.outer.client.timeout_.in-us:: become (Closed_ null)
-    if failure: become (Closed_ null)
+  enter: after --us=outer.outer.client.timeout_.in-us:: become (Closed_ null)
+
+  failed exception/any -> bool:
+    become (Closed_ null)
+    return true
 
 class Closed_ extends ClientState_:
   /** Null if the client was closed by the application. */

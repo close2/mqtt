@@ -84,10 +84,12 @@ class Accepting_ extends BrokerPhase_:
   constructor .broker:
 
   enter:
-    failure := retry-out-of-memory_:
-      run --background:: guard-task_ (:: accept_): broker.machine_.close broker --reason=it
-      broker.run-background_ this
-    if failure: broker.machine_.close broker --reason=failure
+    run --background:: accept_
+    broker.run-background_ this
+
+  failed exception/any -> bool:
+    broker.machine_.close broker --reason=exception
+    return true
 
   accept_ -> none:
     broker.machine_.acceptor = Task.current
@@ -101,8 +103,11 @@ class Stopping_ extends BrokerPhase_:
 
   enter:
     retry-out-of-memory_: broker.listener_.close
-    failure := retry-out-of-memory_: run --background:: guard-task_ (:: finish_): become (Stopped_ it)
-    if failure: become (Stopped_ failure)
+    run --background:: finish_
+
+  failed exception/any -> bool:
+    become (Stopped_ exception)
+    return true
 
   finish_ -> none:
     root := broker.machine_
@@ -150,9 +155,11 @@ class Handshaking_ extends State:
   connection/PacketConnection_
   constructor .client .connection: own connection
 
-  enter:
-    failure := retry-out-of-memory_: run --background:: guard-task_ (:: handshake_): become (Gone_ client it)
-    if failure: become (Gone_ client failure)
+  enter: run --background:: handshake_
+
+  failed exception/any -> bool:
+    become (Gone_ client exception)
+    return true
 
   handshake_ -> none:
     broker := client.broker
@@ -217,9 +224,11 @@ class Serving_ extends State:
     // Closed first.
     own attached
 
-  enter:
-    failure := retry-out-of-memory_: run --background:: guard-task_ (:: serve_): become (Gone_ client it)
-    if failure: become (Gone_ client failure)
+  enter: run --background:: serve_
+
+  failed exception/any -> bool:
+    become (Gone_ client exception)
+    return true
 
   serve_ -> none:
     broker := client.broker
@@ -227,7 +236,7 @@ class Serving_ extends State:
       retry-out-of-memory_: broker.logger_.debug "client connected" --tags={"client": client.printable-id}
       connection.write (broker.connack_ request attached.attachment connection)
       // Not before CONNACK, which must be the first packet.
-      run --background:: guard-task_ (:: write_): become (Gone_ client it)
+      run --background:: write_
       defer: | is-exception exception |
         if is-exception and is-active: broker.farewell_ request connection exception.value
       broker.serve_ this
