@@ -67,13 +67,14 @@ The state of a client, and everything that survives a connection.
 ```
 Created_    --> Connecting_
 Connecting_ --> Online_, Waiting_
-Online_     --> Closing_, Waiting_
+Online_     --> Closing_, Lost_
+Lost_       --> Waiting_
 Waiting_    --> Connecting_
 any state   --> Closed_
 ```
 
-Connecting_, Connected_, and Waiting_ are inside of Running_. Online_ and Closing_ are inside of
-  Connected_, which owns the connection.
+Connecting_, Connected_, and Waiting_ are inside of Running_. Online_, Closing_ and Lost_ are
+  inside of Connected_, which owns the connection.
 
 Nothing waits for the network in an event. That only happens in the tasks of the states. But the
   states close their connection in an event. So $Link.close must be fast.
@@ -176,11 +177,12 @@ class ClientMachine_ extends Machine:
       else:
         message/PublishPacket := incoming_.first
         result/Message := convert.call message
+        // Restarting a timer can run out of memory, but doing so twice is harmless.
+        state_.message-taken
         incoming_.remove-first
         incoming-count_--
         incoming-bytes_ -= message.content-size
         has-stalled_ = false
-        state_.message-taken
         result
 
   wait-online -> none:
@@ -280,13 +282,15 @@ class Running_ extends State:
     if delay: retry-out-of-memory_: client.logger_.warn "not connected" --tags={"error": failure, "retry-in": delay}
     else: retry-out-of-memory_: client.logger_.error "client failed" --tags={"error": failure}
     // Closing the connection releases memory, and accepted operations stay pending.
-    retry-out-of-memory_: state.event:
+    change-failure := retry-out-of-memory_: state.event:
       // The application might have closed the client while this task was logging.
       is-closing := (state.machine as ClientMachine_).is-closing
       state.become
           is-closing
               ? (Closed_ null)
               : delay ? (Waiting_ this delay --attempt=attempt + 1) : (Closed_ failure)
+    // Without another state, nobody would go on. So $failed must decide.
+    if change-failure and change-failure != "STATE_CHANGED": throw change-failure
 
 class Waiting_ extends ClientState_:
   outer/Running_
@@ -402,8 +406,9 @@ class Connected_ extends State:
     event:
       await: is-closing or has-room_ received
       if is-closing: return
-      add_ received
+      // Adding is last. The caller repeats this if the memory runs out.
       if is-paused: reader_.current.become Reading_
+      add_ received
 
   add_ received/PacketEvent_ -> none:
     packets_.add received
@@ -424,6 +429,8 @@ class Connected_ extends State:
 
   /** Called if the reader waited for the whole keep-alive interval. */
   stalled -> none:
+    // The connection might have failed in the meantime.
+    if root_.current is Lost_: return
     failure_ = CapacityError "incoming messages"
     // If this already happened, and the application still hasn't taken a message, then
     // it probably waits for an operation whose acknowledgment is behind the unread

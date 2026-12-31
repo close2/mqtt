@@ -20,8 +20,9 @@ them at once, and a region can't be removed before its outer state ends. So `Bro
 ## What is better
 
 - **Fields that can't be wrong.** These are gone: `started_`, `stopping`, `terminal_`, `online_`, `paused`,
-  `connected-since_`, the tasks `reader_` and `owner_`, `connection_`, the generation of packets, and the code that resets
-  them. They are states, or fields of the state for one connection.
+  `connected-since_`, `connection_`, the generation of packets, and the code that resets them. They are states, or
+  fields of the state for one connection. A few fields remain, like the two tasks: a call of `close` has to know
+  whether it comes from the client itself.
 - **Late events.** A reader whose connection is gone can't change anything. The package takes care of that.
 - **Cleanup.** The states own the connection and the session. `release_` of the broker and `release-connection_` of the
   client aren't needed.

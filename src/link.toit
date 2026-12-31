@@ -17,6 +17,10 @@ A single connection's byte stream. A closed link is never reopened.
 Reading returns at least one byte, or null at the end of the stream.
 Close is idempotent, does not throw, and unblocks pending reads and writes.
   Writes may be partial but must make progress or throw.
+
+The client and the broker cancel the task that reads, writes, accepts or opens, and wait for its end
+  before they close the link. So these methods must also end if the current task is canceled, as all
+  functions of the SDK that wait do.
 */
 interface Link:
   read -> ByteArray?

@@ -155,8 +155,7 @@ class ServedClient_ extends Machine:
       else if state is not Gone_: state.become (Gone_ this null)
 
   /** The identifier of the client for logs. A client must not be able to forge lines of the log. */
-  printable-id -> string?:
-    return id and (id.to-byte-array.any: it < ' ' or it == 0x7f) ? "(not printable)" : id
+  printable-id -> string?: return printable_ id
 
 class Handshaking_ extends State:
   client/ServedClient_
