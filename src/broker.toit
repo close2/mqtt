@@ -128,7 +128,8 @@ class Broker:
   */
   guard-storage_ [block] -> none:
     defer: | is-exception exception |
-      if is-exception and exception.value is StorageError: machine_.close this --reason=exception.value
+      if is-exception and exception.value is StorageError:
+        critical-do --no-respect-deadline: machine_.close this --reason=exception.value
     critical-do --no-respect-deadline: block.call
 
   /**

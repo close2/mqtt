@@ -98,7 +98,7 @@ last ones in `audit-findings`. This branch contains a copy of the latter.
 8. `await` throws in `enter`, `leave` and `failed`, where it would wait forever.
 9. The steps of a change can also be repeated if there isn't even memory for a call.
 
-This makes changing a state slower (2.8 instead of 1.7 µs), and a machine larger (144 instead of 86 bytes).
+This makes changing a state slower (2.8 instead of 1.7 µs), and a machine larger (152 instead of 86 bytes).
 
 Still open: a region can't be removed.
 

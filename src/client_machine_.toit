@@ -270,6 +270,8 @@ class Running_ extends State:
 
   /** Leaves the $state because of a $failure. Connects again after some time if that makes sense. */
   try-again state/State failure/any --attempt/int -> none:
+    // If the application is just closing the client, then this isn't a failure.
+    if failure == "STATE_CHANGED" and (retry-out-of-memory_: state.event: null) == "STATE_CHANGED": return
     delay/Duration? := null
     bookkeeping-failure := retry-out-of-memory_:
       if is-memory-error_ failure: failure = ConnectionError "OUT_OF_MEMORY" failure
