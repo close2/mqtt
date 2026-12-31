@@ -344,6 +344,8 @@ class Connected_ extends State:
   /** The $PacketEvent_ objects that weren't handled yet. */
   packets_/Deque := Deque
   control-events_/int := 0
+  /** Whether the current packet of the reader was handed over. */
+  is-added_/bool := false
   /** Whether it's the turn of the operations. Neither kind of event can starve the other. */
   prefer-operation_/bool := false
   /** When the reader last handed over a packet, or the application made room for it. */
@@ -377,6 +379,7 @@ class Connected_ extends State:
       failure := catch: packet = connection.read
       // The owner waits for this event. Without it, an acknowledgment would be lost.
       event-failure/any := null
+      is-added_ = false
       while true:
         event-failure = retry-out-of-memory_: received_ (PacketEvent_ packet --failure=failure)
         if not is-memory-error_ event-failure: break
@@ -385,9 +388,11 @@ class Connected_ extends State:
   /**
   Hands a packet of the reader to the owner.
 
-  Waits while there isn't enough room.
+  Waits while there isn't enough room. Can be repeated if it runs out of memory.
   */
   received_ received/PacketEvent_ -> none:
+    // The end of an earlier event might have failed.
+    if is-added_: return
     root := root_
     if received.bytes > root.max-incoming-bytes_:
       // Waiting would not help.
@@ -406,7 +411,6 @@ class Connected_ extends State:
     event:
       await: is-closing or has-room_ received
       if is-closing: return
-      // Adding is last. The caller repeats this if the memory runs out.
       if is-paused: reader_.current.become Reading_
       add_ received
 
@@ -414,6 +418,7 @@ class Connected_ extends State:
     packets_.add received
     if received.is-message: root_.charge_ received
     else: control-events_++
+    is-added_ = true
 
   has-room_ received/PacketEvent_ -> bool:
     return received.is-message ? root_.has-room_ received : control-events_ < MAX-CONTROL-EVENTS_

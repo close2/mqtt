@@ -195,6 +195,8 @@ class Handshaking_ extends State:
       release connection
       is-released = true
       become-failure := retry-out-of-memory_: become next
+      // If the first call failed, then the next state was closed, and the second call throws this.
+      if become-failure == "STATE_REUSED": become-failure = "OUT_OF_MEMORY"
       if become-failure: throw become-failure
     if not failure or not is-active: return
     // Still needed for the answer.

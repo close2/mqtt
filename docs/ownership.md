@@ -1,7 +1,7 @@
 # Ownership and failure boundaries
 
 On this branch, the state machines from [statemachine.md](statemachine.md) have replaced the monitors
-for the lifetime. A state owns its connection and its tasks, so there are no generations, and
+for the lifetime. A state owns its connection and its tasks, so the client has no generations, and
 nothing of an old connection can reach a new one.
 
 ```mermaid

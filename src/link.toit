@@ -18,9 +18,9 @@ Reading returns at least one byte, or null at the end of the stream.
 Close is idempotent, does not throw, and unblocks pending reads and writes.
   Writes may be partial but must make progress or throw.
 
-The client and the broker cancel the task that reads, writes, accepts or opens, and wait for its end
-  before they close the link. So these methods must also end if the current task is canceled, as all
-  functions of the SDK that wait do.
+These methods must also end if the current task is canceled, as all functions of the SDK that wait do. The
+  client and the broker cancel a task, and wait for its end, before they release what it uses. They can
+  still call `close` while another task reads, writes or accepts.
 */
 interface Link:
   read -> ByteArray?
@@ -110,7 +110,10 @@ class TcpListener implements Listener:
     while not closed_:
       socket/tcp.Socket? := null
       failure := catch: socket = socket_.accept
-      if closed_: return null
+      if closed_:
+        // A client can connect while the listener is closed.
+        if socket: retry-out-of-memory_: socket.close
+        return null
       if failure: throw failure
       // The native listener can return null after a readiness race.
       if socket:

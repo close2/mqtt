@@ -17,6 +17,14 @@ the client is almost the same, but the time limit for an application that doesn'
 `Paused_`. The sessions of the broker do have states (attached or not), but routing a message needs all of
 them at once, and a region can't be removed before its outer state ends. So `BrokerState_` is still a monitor.
 
+Three details are different:
+
+- When a connection of the broker ends, then the broker first detaches the session, which can publish the last will, and
+  then closes the connection. The version with monitors does it the other way round.
+- While the reader of the client is paused, only the timer of `Paused_` checks the connection. It starts again when the
+  application takes a message. A missing PINGRESP doesn't matter during that time.
+- `Client.close` also waits until the task that reads has ended.
+
 ## What is better
 
 - **Fields that can't be wrong.** These are gone: `started_`, `stopping`, `terminal_`, `online_`, `paused`,
