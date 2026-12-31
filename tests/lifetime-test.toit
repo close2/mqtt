@@ -59,8 +59,6 @@ main:
   expect (silent.ping-due 1_900_000)
 
   expect-null (KeepAlive_ Duration.ZERO 0).next-deadline
-  expect-null ((KeepAlive_ Duration.ZERO 0).next-deadline --paused)
-  expect-not ((KeepAlive_ Duration.ZERO 0).is-stalled 9_000_000)
 
   // The answer to a ping can be behind other packets, which also show that the broker is there.
   busy := KeepAlive_ (Duration --s=1) 0
@@ -74,16 +72,13 @@ main:
   expect-equals 2_800_000 busy.next-deadline
   expect (busy.ping-expired 2_800_000)
 
-  // A paused reader is stalled an interval after the last packet, whatever is written.
-  paused := KeepAlive_ (Duration --s=1) 0
-  paused.read 500_000
-  paused.wrote 1_400_000
-  expect-equals 1_500_000 (paused.next-deadline --paused)
-  expect-not (paused.is-stalled 1_499_999)
-  expect (paused.is-stalled 1_500_000)
-
   retry := RetryPolicy --attempts=3
   expect-equals (Duration --s=1) (retry.delay failure 0)
   expect-equals (Duration --s=4) (retry.delay failure 2)
   expect-null (retry.delay failure 3)
+  // Delays don't overflow.
+  slow := RetryPolicy --initial-delay=(Duration --h=3) --maximum-delay=(Duration --h=200_000)
+  expect-equals (Duration --h=6) (slow.delay failure 1)
+  [30, 63, 1000].do: expect-equals (Duration --h=200_000) (slow.delay failure it)
+  expect-equals Duration.ZERO ((RetryPolicy --initial-delay=Duration.ZERO).delay failure 1000)
   expect-null (retry.delay (ProtocolError "bad flags") 0)

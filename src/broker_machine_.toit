@@ -45,9 +45,11 @@ class BrokerMachine_ extends Machine:
 
   /** Stops the $broker, unless that has already happened. The $reason is null if nothing failed. */
   close broker/Broker --reason/any=null -> none:
-    event:
-      if reason and not failure: failure = reason
-      if not state_.is-stopping: state_.become (Stopping_ broker)
+    // If the state of the current task is being left, then the broker is already stopping.
+    catch --unwind=(: it != "STATE_CHANGED"):
+      event:
+        if reason and not failure: failure = reason
+        if not state_.is-stopping: state_.become (Stopping_ broker)
 
   /** Returns false if the broker doesn't accept the $client. */
   add client/ServedClient_ -> bool:

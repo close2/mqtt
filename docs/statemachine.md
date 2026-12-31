@@ -12,8 +12,9 @@ same behavior and API as in `mqtt/25-audit-findings`, but use the package
 
 They replace `ClientState_`, `BrokerTasks_`, and the code that starts and cleans up tasks.
 
-These parts didn't change, since they have no states: packets, codecs, the main loop of the client, and the
-bookkeeping of messages. The sessions of the broker do have states (attached or not), but routing a message needs all of
+These parts didn't change, since they have no states: packets, codecs, and the bookkeeping of messages. The main loop of
+the client is almost the same, but the time limit for an application that doesn't take its messages is now a timer of
+`Paused_`. The sessions of the broker do have states (attached or not), but routing a message needs all of
 them at once, and a region can't be removed before its outer state ends. So `BrokerState_` is still a monitor.
 
 ## What is better

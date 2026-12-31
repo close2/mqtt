@@ -114,6 +114,8 @@ class ClientMachine_ extends Machine:
   lifetime/Completion_ := Completion_
   /** The task that currently works for the client, and calls the code of the application. */
   worker/Task? := null
+  /** Set if a task closed the client when its state had already ended. */
+  must-close/bool := false
   /** The task that reads from the current connection. */
   reader/Task? := null
 
@@ -134,7 +136,12 @@ class ClientMachine_ extends Machine:
     return identical self worker or identical self reader
 
   begin client/Client -> none: event: state_.begin client
-  close --force/bool -> none: event: state_.close --force=force
+
+  close --force/bool -> none:
+    failure := catch --unwind=(: it != "STATE_CHANGED"): event: state_.close --force=force
+    // The state of the current task is being left, almost always because the client closes.
+    if failure: must-close = true
+
   status -> string: return event: state_.name
   is-created -> bool: return event: current is Created_
   is-online -> bool: return event: current is Online_
@@ -299,7 +306,9 @@ class Connecting_ extends ClientState_:
   name: return "connecting"
   close --force/bool: become (Closed_ null)
 
-  enter: run --background:: connect_
+  enter:
+    if (machine as ClientMachine_).must-close: become (Closed_ null)
+    else: run --background:: connect_
 
   connect_ -> none:
     (machine as ClientMachine_).worker = Task.current
@@ -313,7 +322,11 @@ class Connecting_ extends ClientState_:
       become next
       // Now owned by the next state. If there wasn't enough memory for the call, then it isn't.
       connection = null
-    if failure: outer.try-again this failure --attempt=attempt
+    if failure:
+      // Now, since logging in `try-again` can take some time.
+      if connection: connection.close
+      connection = null
+      outer.try-again this failure --attempt=attempt
 
 /** Owns the connection. */
 class Connected_ extends State:
@@ -498,8 +511,6 @@ class Paused_ extends State:
   enter:
     if connected.keep-alive.is-zero: return
     timer_ = after --us=connected.keep-alive.in-us:: connected.stalled
-
-  failed exception/any -> bool: return connected.failed exception
 
   message-taken: if timer_: timer_.restart --us=connected.keep-alive.in-us
 

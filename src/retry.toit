@@ -22,8 +22,12 @@ class RetryPolicy:
   delay failure/any attempt/int -> Duration?:
     if failure is not ConnectionError: return null
     if attempts >= 0 and attempt >= attempts: return null
-    factor := 1 << (min attempt 30)
-    return Duration --us=(min maximum-delay.in-us (initial-delay.in-us * factor))
+    // Doubles step by step, since a single multiplication could overflow.
+    delay := initial-delay.in-us
+    (min attempt 63).repeat:
+      if delay > maximum-delay.in-us / 2: return maximum-delay
+      delay *= 2
+    return Duration --us=delay
 
 /**
 Tracks keepalive using timestamps; it performs no I/O and owns no task.
@@ -52,15 +56,10 @@ class KeepAlive_:
   next-ping_ -> int:
     return (ping-deadline_ ? last-write_ : (min last-write_ last-read_)) + interval_
 
-  /** The next time to check this object. If $paused, then including $is-stalled. */
-  next-deadline --paused/bool=false -> int?:
+  /** The next time to check this object. */
+  next-deadline -> int?:
     if interval_ == 0: return null
-    result := ping-deadline_ ? (min ping-deadline_ next-ping_) : next-ping_
-    return paused ? (min result (last-read_ + interval_)) : result
-
-  /** Whether nothing was read for the whole interval. */
-  is-stalled now/int -> bool:
-    return interval_ != 0 and now >= last-read_ + interval_
+    return ping-deadline_ ? (min ping-deadline_ next-ping_) : next-ping_
 
   ping-expired now/int -> bool:
     return ping-deadline_ != null and now >= ping-deadline_
