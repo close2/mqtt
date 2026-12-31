@@ -32,6 +32,14 @@ class Operation_:
   Once the broker owns a message with QoS 2, this is the $PubRelPacket.
   */
   packet/Packet := ?
+  /**
+  What this operation has replaced, in case that it has to be undone.
+
+  The $PublishPacket of a message with QoS 2 whose $packet is a $PubRelPacket: a broker that
+    lost the session might also have lost the message. Or the earlier $SubscribePacket for
+    the same filter, which is still valid if the broker rejects this operation.
+  */
+  replaced/Packet? := null
   /** Whether the packet was given an identifier, and might have been written. */
   registered/bool := false
   /** Whether this message counts as unacknowledged for the broker of the current connection. */
@@ -57,9 +65,11 @@ class PacketEvent_:
 The state of a client, and everything that survives a connection.
 
 ```
-Created_ --> Running_ --------------------------------> Closed_
-              Connecting_ --> Connected_ --> Waiting_
-                               Online_ --> Closing_
+Created_    --> Connecting_
+Connecting_ --> Online_, Waiting_
+Online_     --> Closing_, Waiting_
+Waiting_    --> Connecting_
+any state   --> Closed_
 ```
 
 Connecting_, Connected_, and Waiting_ are inside of Running_. Online_ and Closing_ are inside of
@@ -137,19 +147,22 @@ class ClientMachine_ extends Machine:
         active_.remove operation
         bytes_ -= operation.bytes
 
-  receive -> PublishPacket?:
+  /** Returns what the $convert block makes of the next message. If it throws, then nothing is lost. */
+  receive [convert] -> Message?:
     return event:
       await: current is Closed_ or not incoming_.is-empty
       if incoming_.is-empty:
         state_.check-failure
         null
       else:
-        message/PublishPacket := incoming_.remove-first
+        message/PublishPacket := incoming_.first
+        result/Message := convert.call message
+        incoming_.remove-first
         incoming-count_--
         incoming-bytes_ -= message.content-size
         has-stalled_ = false
         state_.message-taken
-        message
+        result
 
   wait-online -> none:
     event:
@@ -225,8 +238,13 @@ class Running_ extends State:
 
   /** Also called for failures of the inner states. */
   failed exception/any -> bool:
-    // Leaving the state releases memory, and accepted operations stay pending.
-    become (is-memory-error_ exception ? (Waiting_ this (Duration --ms=100) --attempt=0) : (Closed_ exception))
+    if (machine as ClientMachine_).state_.is-closing:
+      become (Closed_ null)
+    else if is-memory-error_ exception:
+      // Leaving the state releases memory, and accepted operations stay pending.
+      become (Waiting_ this (Duration --ms=100) --attempt=0)
+    else:
+      become (Closed_ exception)
     return true
 
   /** Leaves the $state because of a $failure. Connects again after some time if that makes sense. */
@@ -243,8 +261,13 @@ class Running_ extends State:
     if delay: retry-out-of-memory_: client.logger_.warn "not connected" --tags={"error": failure, "retry-in": delay}
     else: retry-out-of-memory_: client.logger_.error "client failed" --tags={"error": failure}
     // Closing the connection releases memory, and accepted operations stay pending.
-    retry-out-of-memory_:
-      state.become (delay ? (Waiting_ this delay --attempt=attempt + 1) : (Closed_ failure))
+    retry-out-of-memory_: state.event:
+      // The application might have closed the client while this task was logging.
+      is-closing := (state.machine as ClientMachine_).state_.is-closing
+      state.become
+          is-closing
+              ? (Closed_ null)
+              : delay ? (Waiting_ this delay --attempt=attempt + 1) : (Closed_ failure)
 
 class Waiting_ extends ClientState_:
   outer/Running_
@@ -382,7 +405,7 @@ class Connected_ extends State:
   own_ -> none:
     root_.worker = Task.current
     client := outer.client
-    retry-out-of-memory_: client.logger_.info "connected"
+    retry-out-of-memory_: client.logger_.info "connected" --tags={"session-present": client.is-resumed_}
     failure := catch --unwind=(: it == "STATE_CHANGED"):
       defer: | is-exception exception |
         if is-exception: client.report-failure_ connection exception.value
@@ -470,7 +493,8 @@ class Online_ extends ClientState_:
   close --force/bool: become (force ? (Closed_ null) : (Closing_ outer))
   message-taken: outer.message-taken
 
-  // Not in the outer state, so that the client is online when the owner calls it.
+  // Not in the outer state, so that the client is online when the owner calls it. The task belongs
+  // to the outer state. So nothing that can fail may follow, since this method would run again.
   enter: outer.run --background:: outer.own_
 
 /** The owner still has to tell the broker that the client disconnects. */

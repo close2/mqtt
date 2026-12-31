@@ -50,7 +50,8 @@ class Broker:
   Constructs a broker. It doesn't accept clients before the call to $start.
 
   If the $authenticate lambda is given, then it is called with the $ConnectPacket of each
-    client, and returns whether the client is allowed to connect.
+    client, and returns whether the client is allowed to connect. The password is a string, or
+    a byte array if it isn't valid UTF-8.
   A client gets the session, and thus the messages, of its $ConnectPacket.client-id. If there is
     an $authenticate lambda, then the session belongs to the username, and the broker refuses
     clients with a different one. All clients can publish and subscribe to all topics.
@@ -66,7 +67,7 @@ class Broker:
     listener_ = listener
     limits_ = limits
     state_ = BrokerState_ limits store shared_
-    machine_ = BrokerMachine_ limits.connections
+    machine_ = BrokerMachine_ limits.connections + 1
     this.wire_ = wire_ or (Wire --max-packet-size=limits.packet-bytes)
     authenticate_ = authenticate
     logger_ = logger.with-name "mqtt.broker"
@@ -166,8 +167,8 @@ class Broker:
     is-reported := false
     retry-out-of-memory_: is-reported = machine_.report failure
     if not is-reported: return
-    id := client and client.printable-id
-    retry-out-of-memory_: logger_.info "client failed" --tags={"client": id, "error": failure}
+    retry-out-of-memory_:
+      logger_.info "client failed" --tags={"client": client and client.printable-id, "error": failure}
 
   // The following methods are the differences between the versions of the protocol. The
   // broker in 'v5-broker.toit' overrides them.
@@ -201,6 +202,8 @@ class Broker:
       return ConnAckPacket --return-code=ConnAckPacket.IDENTIFIER-REJECTED
     if failure is NotAuthorizedError_:
       return ConnAckPacket --return-code=ConnAckPacket.NOT-AUTHORIZED
+    if failure is CapacityError:
+      return ConnAckPacket --return-code=ConnAckPacket.SERVER-UNAVAILABLE
     return null
 
   /**

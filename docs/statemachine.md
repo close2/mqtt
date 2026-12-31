@@ -1,7 +1,7 @@
 # With the statemachine package
 
 This branch is for a comparison, and isn't meant to be merged. The client and the broker have the
-same behavior and API as in `mqtt/23-internal-libraries`, but use the package
+same behavior and API as in `mqtt/25-audit-findings`, but use the package
 [`statemachine`](https://github.com/close2/toit-statemachine) for everything that has a state:
 
 | Machine | States |
@@ -19,7 +19,7 @@ them at once, and a region can't be removed before its outer state ends. So `Bro
 ## What is better
 
 - **Fields that can't be wrong.** These are gone: `started_`, `stopping`, `terminal_`, `online_`, `paused`,
-  `connected-since_`, `reader_`, `owner_`, `connection_`, the generation of packets, and the code that resets
+  `connected-since_`, the tasks `reader_` and `owner_`, `connection_`, the generation of packets, and the code that resets
   them. They are states, or fields of the state for one connection.
 - **Late events.** A reader whose connection is gone can't change anything. The package takes care of that.
 - **Cleanup.** The states own the connection and the session. `release_` of the broker and `release-connection_` of the
@@ -67,7 +67,8 @@ could repeat it from the outside. Now the package does that itself.
 
 ## Changes of the package
 
-The first two have their own PRs in the repository of the package. The others are in its branch `full-heap`.
+The first two have their own PRs in the repository of the package. The next four are in its branch `full-heap`, and the
+last ones in `audit-findings`. This branch contains a copy of the latter.
 
 1. A state can be left while its task waits in `await`. Before, both waited for each other forever.
 2. `run --background`. Otherwise a program that forgets to close the client never ends.
@@ -76,8 +77,10 @@ The first two have their own PRs in the repository of the package. The others ar
 4. `failed` of a state handles the exceptions of `enter`, `run` and `after`, also those of the inner states.
 5. `await --deadline`, instead of a timer that only wakes the task.
 6. A timer doesn't need a new task if there are no other timers.
+7. `after --background`, for timers that must not keep the program running.
+8. `await` throws in `enter`, `leave` and `failed`, where it would wait forever.
 
-This makes changing a state slower (2.4 instead of 1.7 µs), and a machine larger (120 instead of 86 bytes).
+This makes changing a state slower (2.4 instead of 1.7 µs), and a machine larger (128 instead of 86 bytes).
 
 Still open: a region can't be removed.
 

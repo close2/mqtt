@@ -23,6 +23,7 @@ An event of a $ServedClient_ may call this machine, but not the other way round.
   tasks could wait for each other.
 */
 class BrokerMachine_ extends Machine:
+  /** The number of connections, including the one that can wait for its first packet. */
   max-clients_/int
   /** A $ServedClient_ for each connection. */
   clients_/List := []
@@ -70,7 +71,7 @@ class BrokerMachine_ extends Machine:
   /** Whether the current task belongs to the broker. */
   is-own-task -> bool:
     self := Task.current
-    return event: identical self acceptor or (clients_.any: identical it.worker self)
+    return event: identical self acceptor or (clients_.any: identical it.worker self or identical it.writer self)
 
 abstract class BrokerPhase_ extends State:
   is-stopping -> bool: return false
@@ -136,8 +137,9 @@ Handshaking_ --> Serving_ --> Gone_
 class ServedClient_ extends Machine:
   broker/Broker
   id/string? := null
-  /** The task that calls the code of the application. */
+  /** The tasks that read and write. They call the code of the application, for example the store. */
   worker/Task? := null
+  writer/Task? := null
   constructor .broker:
 
   disconnect -> none:
@@ -231,6 +233,7 @@ class Serving_ extends State:
     return true
 
   serve_ -> none:
+    client.worker = Task.current
     broker := client.broker
     failure := catch:
       retry-out-of-memory_: broker.logger_.debug "client connected" --tags={"client": client.printable-id}
@@ -243,6 +246,7 @@ class Serving_ extends State:
     retry-out-of-memory_: become (Gone_ client failure)
 
   write_ -> none:
+    client.writer = Task.current
     broker := client.broker
     failure := catch:
       broker.write-deliveries_ attached.session attached.generation connection
