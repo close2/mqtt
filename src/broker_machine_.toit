@@ -146,6 +146,8 @@ class ServedClient_ extends Machine:
   /** The tasks that read and write. They call the code of the application, for example the store. */
   worker/Task? := null
   writer/Task? := null
+  /** Whether the client disconnected on its own, and doesn't want its will to be published. */
+  is-graceful/bool := false
   constructor .broker:
 
   disconnect -> none:
@@ -173,8 +175,10 @@ class Handshaking_ extends State:
     client.worker = Task.current
     request/ConnectPacket? := null
     session/AttachedSession_? := null
+    next/Serving_? := null
     is-released := false
-    defer: if session: session.close
+    // The next state owns the session, but only if it is entered.
+    defer: if session and not (next and next.is-active): session.close
     failure := catch:
       with-timeout broker.limits_.handshake-timeout:
         packet := connection.read --expected-kind=ConnectPacket.TYPE
@@ -183,15 +187,14 @@ class Handshaking_ extends State:
         client.id = request.client-id
         connection.wire = broker.wire-for_ request
         broker.authorize_ request connection
-      session = AttachedSession_ broker
+      session = AttachedSession_ client
       session.attachment = broker.state_.attach request connection Time.monotonic-us
           --owner=(broker.owner_ request connection)
       // The session has a copy.
       request.last-will = null
       // The broker might have chosen it.
       client.id = session.attachment.session.id
-      next := Serving_ client connection request session
-      session = null  // Now owned by the next state.
+      next = Serving_ client connection request session
       release connection
       is-released = true
       become-failure := retry-out-of-memory_: become next
@@ -211,21 +214,23 @@ class Handshaking_ extends State:
 
 /** Detaches the connection from its session when it is closed. */
 class AttachedSession_:
-  broker/Broker
+  client/ServedClient_
   attachment/Attachment_? := null
-  /** Whether the client disconnected on its own, and doesn't want its will to be published. */
-  is-graceful/bool := false
-  constructor .broker:
+  is-closed_/bool := false
+  constructor .client:
 
   session -> BrokerSession_: return attachment.session
   generation -> int: return attachment.generation
 
+  /** Can be called more than once. */
   close -> none:
-    if not attachment: return
+    if not attachment or is-closed_: return
+    broker := client.broker
     failure := retry-out-of-memory_:
       broker.state_.detach session generation Time.monotonic-us
-          --graceful=(is-graceful or broker.machine_.is-stopping)
+          --graceful=(client.is-graceful or broker.machine_.is-stopping)
     if failure: broker.client-failed_ failure
+    is-closed_ = true
 
 class Serving_ extends State:
   client/ServedClient_
@@ -278,5 +283,7 @@ class Gone_ extends State:
 
   enter:
     broker := client.broker
-    if failure: broker.client-failed_ failure --client=client
+    // The writer can fail while the reader still finds the DISCONNECT of the client.
+    is-relevant := not client.is-graceful or failure is StorageError
+    if failure and is-relevant: broker.client-failed_ failure --client=client
     retry-out-of-memory_: broker.machine_.remove client
