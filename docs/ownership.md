@@ -1,12 +1,16 @@
 # Ownership and failure boundaries
 
+On this branch, the state machines from [statemachine.md](statemachine.md) have replaced the monitors
+for the lifetime. A state owns its connection and its tasks, so there are no generations, and
+nothing of an old connection can reach a new one.
+
 ```mermaid
 flowchart TD
-  App[Application tasks] -->|bounded admission| Inbox[ClientState monitor]
-  Inbox --> Owner[Client lifetime owner]
+  App[Application tasks] -->|bounded admission| Inbox[ClientMachine_]
+  Inbox --> Owner[Task of the current state]
   Owner --> Session[Pending IDs and desired subscriptions]
   Owner --> Connection[One connection attempt]
-  Reader[Reader task] -->|complete packet or failure plus generation| Inbox
+  Reader[Reader task] -->|complete packet or failure| Inbox
   Connection --> Reader
   Owner -->|complete or fail| Receipts[Operation receipts]
   Owner -->|accept complete message then ACK| Delivery[Bounded application inbox]
@@ -14,14 +18,14 @@ flowchart TD
   App -->|receive| Delivery
 ```
 
-The client owner alone opens connections, decides retries, allocates protocol IDs,
+The client owner is the task of the state `Connecting_`, and then the one of `Connected_`. It alone opens connections, decides retries, allocates protocol IDs,
 records pending operations, and processes acknowledgements. The reader reports
-complete packets or errors tagged with its connection generation. It never retries
-or invokes application code. Old-generation events cannot affect a new attempt.
+complete packets or errors. It never retries or invokes application code. It ends with
+the state of its connection, so its events cannot affect a new attempt.
 The writer has an I/O deadline. Keepalive is a timestamp state object, driven by the
 owner's event-loop deadline, with no separate pinger task.
 
-`ClientState_` serializes bounded admission and notification. It does not perform
+`ClientMachine_` serializes bounded admission and notification. It does not perform
 I/O. Each accepted operation remains charged until completion, across reconnects.
 Payload copying happens after admission capacity is obtained. Pending QoS 1 state
 and its packet ID exist before the first write, so ACK timing cannot lose a receipt.

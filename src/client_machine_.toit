@@ -441,9 +441,10 @@ class Connected_ extends State:
         if is-exception: client.report-failure_ connection exception.value
       client.exchange-packets_ this (KeepAlive_ keep-alive since)
     is-done := false
-    retry-out-of-memory_:
-      is-done = event: is-closing
-      if is-done: become (Closed_ null)
+    // Not only when $Running_.try-again has logged the failure, since that can take some time.
+    retry-out-of-memory_: event:
+      is-done = is-closing
+      become (is-done ? (Closed_ null) : (Lost_ this))
     if is-done: return
     is-stable := Time.monotonic-us - since >= client.retry_.stable-after.in-us
     outer.try-again this failure --attempt=(is-stable ? 0 : attempt)
@@ -524,6 +525,15 @@ class Online_ extends ClientState_:
   // Not in the outer state, so that the client is online when the owner calls it. The task belongs
   // to the outer state. So nothing that can fail may follow, since this method would run again.
   enter: outer.run --background:: outer.own_
+
+/** The connection has failed. The owner still has to decide what happens next. */
+class Lost_ extends ClientState_:
+  outer/Connected_
+  constructor .outer:
+  name: return "reconnecting"
+  close --force/bool: become (Closed_ null)
+
+  enter: outer.connection.close
 
 /** The owner still has to tell the broker that the client disconnects. */
 class Closing_ extends ClientState_:

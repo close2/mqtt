@@ -6,7 +6,7 @@ same behavior and API as in `mqtt/25-audit-findings`, but use the package
 
 | Machine | States |
 |---|---|
-| [`ClientMachine_`](../src/client_machine_.toit) | Created, Connecting, Connected (Online, Closing), Waiting, Closed. A region of Connected: Reading, Paused |
+| [`ClientMachine_`](../src/client_machine_.toit) | Created, Connecting, Connected (Online, Closing, Lost), Waiting, Closed. A region of Connected: Reading, Paused |
 | [`BrokerMachine_`](../src/broker_machine_.toit) | Idle, Accepting, Stopping, Stopped |
 | [`ServedClient_`](../src/broker_machine_.toit), for each connection | Handshaking, Serving, Gone |
 
@@ -58,8 +58,8 @@ broker only avoids it by a rule: a connection may call the broker, but not the o
 of a slow `Link`. The version with a monitor closes it without holding the monitor.
 
 **A task must react to its cancelation.** The package first waits for the tasks of a state, and then closes what the state
-owns. So `Link.read` must end if its task is canceled, as the links of this library do. With the monitor it's enough if
-`Link.close` ends it.
+owns. So `Link.read` and `Connector.open` must end if their task is canceled, as those of this library do. With the monitor
+it's enough for a link if `Link.close` ends it.
 
 ## A full heap
 
@@ -89,7 +89,7 @@ last ones in `audit-findings`. This branch contains a copy of the latter.
 8. `await` throws in `enter`, `leave` and `failed`, where it would wait forever.
 9. The steps of a change can also be repeated if there isn't even memory for a call.
 
-This makes changing a state slower (2.8 instead of 1.7 µs), and a machine larger (136 instead of 86 bytes).
+This makes changing a state slower (2.8 instead of 1.7 µs), and a machine larger (144 instead of 86 bytes).
 
 Still open: a region can't be removed.
 

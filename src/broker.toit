@@ -149,7 +149,8 @@ class Broker:
   serve-background_ link/Link -> none:
     client/ServedClient_? := null
     defer: | is-exception _ |
-      if is-exception:
+      // The broker cancels this task when it stops.
+      if is-exception: critical-do --no-respect-deadline:
         retry-out-of-memory_: link.close
         // The client might be in there, even if adding it threw.
         if client: retry-out-of-memory_: machine_.remove client

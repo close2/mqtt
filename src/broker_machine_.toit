@@ -32,6 +32,8 @@ class BrokerMachine_ extends Machine:
   /** Why the broker stopped. */
   failure/any := null
   lifetime/Completion_ := Completion_
+  /** Set before the listener is closed, so that the end of the accepting task isn't a failure. */
+  must-stop/bool := false
   /** The task that accepts clients, or cleans up when the broker is stopping. */
   worker/Task? := null
 
@@ -40,7 +42,7 @@ class BrokerMachine_ extends Machine:
   state_ -> BrokerPhase_: return current as BrokerPhase_
 
   begin broker/Broker -> none: event: state_.begin broker
-  is-stopping -> bool: return event: state_.is-stopping
+  is-stopping -> bool: return event: must-stop
   is-idle -> bool: return event: current is Idle_
 
   /** Stops the $broker, unless that has already happened. The $reason is null if nothing failed. */
@@ -49,12 +51,15 @@ class BrokerMachine_ extends Machine:
     catch --unwind=(: it != "STATE_CHANGED"):
       event:
         if reason and not failure: failure = reason
-        if not state_.is-stopping: state_.become (Stopping_ broker)
+        must-stop = true
+      // First, since the change waits for the task that accepts clients.
+      retry-out-of-memory_: broker.listener_.close
+      event: if not state_.is-stopping: state_.become (Stopping_ broker)
 
   /** Returns false if the broker doesn't accept the $client. */
   add client/ServedClient_ -> bool:
     return event:
-      if state_.is-stopping or clients_.size >= max-clients_: false
+      if must-stop or clients_.size >= max-clients_: false
       else:
         clients_.add client
         true
@@ -64,7 +69,7 @@ class BrokerMachine_ extends Machine:
   /** Counts the $failure of a client. Returns false if the broker is the reason for it. */
   report failure/any -> bool:
     return event:
-      if state_.is-stopping: false
+      if must-stop: false
       else:
         client-errors++
         last-client-error = failure
@@ -104,9 +109,7 @@ class Stopping_ extends BrokerPhase_:
   constructor .broker:
   is-stopping: return true
 
-  enter:
-    retry-out-of-memory_: broker.listener_.close
-    run --background:: finish_
+  enter: run --background:: finish_
 
   failed exception/any -> bool:
     become (Stopped_ exception)
