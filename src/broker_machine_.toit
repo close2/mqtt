@@ -32,8 +32,8 @@ class BrokerMachine_ extends Machine:
   /** Why the broker stopped. */
   failure/any := null
   lifetime/Completion_ := Completion_
-  /** The task that accepts clients. */
-  acceptor/Task? := null
+  /** The task that accepts clients, or cleans up when the broker is stopping. */
+  worker/Task? := null
 
   constructor .max-clients_: start Idle_
 
@@ -71,7 +71,7 @@ class BrokerMachine_ extends Machine:
   /** Whether the current task belongs to the broker. */
   is-own-task -> bool:
     self := Task.current
-    return event: identical self acceptor or (clients_.any: identical it.worker self or identical it.writer self)
+    return event: identical self worker or (clients_.any: identical it.worker self or identical it.writer self)
 
 abstract class BrokerPhase_ extends State:
   is-stopping -> bool: return false
@@ -93,7 +93,7 @@ class Accepting_ extends BrokerPhase_:
     return true
 
   accept_ -> none:
-    broker.machine_.acceptor = Task.current
+    broker.machine_.worker = Task.current
     failure := catch: broker.accept-clients_
     retry-out-of-memory_: broker.machine_.close broker --reason=failure
 
@@ -112,6 +112,7 @@ class Stopping_ extends BrokerPhase_:
 
   finish_ -> none:
     root := broker.machine_
+    root.worker = Task.current
     clients := []
     retry-out-of-memory_: clients = event: root.clients_.copy
     clients.do: | client/ServedClient_ | retry-out-of-memory_: client.disconnect
@@ -168,6 +169,7 @@ class Handshaking_ extends State:
     client.worker = Task.current
     request/ConnectPacket? := null
     session/AttachedSession_? := null
+    is-released := false
     defer: if session: session.close
     failure := catch:
       with-timeout broker.limits_.handshake-timeout:
@@ -187,8 +189,12 @@ class Handshaking_ extends State:
       next := Serving_ client connection request session
       session = null  // Now owned by the next state.
       release connection
-      become next
+      is-released = true
+      become-failure := retry-out-of-memory_: become next
+      if become-failure: throw become-failure
     if not failure or not is-active: return
+    // Still needed for the answer.
+    if is-released: own connection
     refusal := broker.refusal_ request failure
     // The client might be gone. The first failure is the interesting one.
     if refusal: catch: connection.write refusal
@@ -243,7 +249,7 @@ class Serving_ extends State:
       defer: | is-exception exception |
         if is-exception and is-active: broker.farewell_ request connection exception.value
       broker.serve_ this
-    retry-out-of-memory_: become (Gone_ client failure)
+    finish_ failure
 
   write_ -> none:
     client.writer = Task.current
@@ -251,8 +257,12 @@ class Serving_ extends State:
     failure := catch:
       broker.write-deliveries_ attached.session attached.generation connection
       broker.farewell_ request connection (ConnectionError "REPLACED_CONNECTION" null)
-    // Other failures mean that the client can't be reached. The reader finds out why.
-    if failure is not StorageError: failure = null
+    finish_ failure
+
+  finish_ failure/any -> none:
+    // A client that has a newer connection hasn't failed.
+    is-replaced := attached.session.generation != attached.generation
+    if is-replaced and failure is not StorageError: failure = null
     retry-out-of-memory_: become (Gone_ client failure)
 
 class Gone_ extends State:

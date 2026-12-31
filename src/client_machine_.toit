@@ -75,7 +75,8 @@ any state   --> Closed_
 Connecting_, Connected_, and Waiting_ are inside of Running_. Online_ and Closing_ are inside of
   Connected_, which owns the connection.
 
-No network or user callback runs in an event. That only happens in the tasks of the states.
+Nothing waits for the network in an event. That only happens in the tasks of the states. But the
+  states close their connection in an event. So $Link.close must be fast.
 
 Accepted operations remain charged until completion, including while disconnected.
   All blocking predicates include $ClientState_.is-closing.
@@ -113,6 +114,8 @@ class ClientMachine_ extends Machine:
   lifetime/Completion_ := Completion_
   /** The task that currently works for the client, and calls the code of the application. */
   worker/Task? := null
+  /** The task that reads from the current connection. */
+  reader/Task? := null
 
   constructor .max-operations_ .max-bytes_ .max-incoming_ .max-incoming-bytes_:
     if max-operations_ < 1 or max-bytes_ < 1 or max-incoming_ < 1 or max-incoming-bytes_ < 1:
@@ -120,6 +123,15 @@ class ClientMachine_ extends Machine:
     start Created_
 
   state_ -> ClientState_: return current as ClientState_
+
+  /** Whether the client is closing. Also works while an outer state is entered. */
+  is-closing -> bool:
+    state := current
+    return state is ClientState_ and (state as ClientState_).is-closing
+
+  is-own-task -> bool:
+    self := Task.current
+    return identical self worker or identical self reader
 
   begin client/Client -> none: event: state_.begin client
   close --force/bool -> none: event: state_.close --force=force
@@ -238,7 +250,7 @@ class Running_ extends State:
 
   /** Also called for failures of the inner states. */
   failed exception/any -> bool:
-    if (machine as ClientMachine_).state_.is-closing:
+    if (machine as ClientMachine_).is-closing:
       become (Closed_ null)
     else if is-memory-error_ exception:
       // Leaving the state releases memory, and accepted operations stay pending.
@@ -263,7 +275,7 @@ class Running_ extends State:
     // Closing the connection releases memory, and accepted operations stay pending.
     retry-out-of-memory_: state.event:
       // The application might have closed the client while this task was logging.
-      is-closing := (state.machine as ClientMachine_).state_.is-closing
+      is-closing := (state.machine as ClientMachine_).is-closing
       state.become
           is-closing
               ? (Closed_ null)
@@ -298,8 +310,9 @@ class Connecting_ extends ClientState_:
       connection = client.open-connection_
       keep-alive := client.open-session_ connection
       next := Online_ (Connected_ outer connection --keep-alive=keep-alive --attempt=attempt)
-      connection = null  // Now owned by the next state.
       become next
+      // Now owned by the next state. If there wasn't enough memory for the call, then it isn't.
+      connection = null
     if failure: outer.try-again this failure --attempt=attempt
 
 /** Owns the connection. */
@@ -337,16 +350,20 @@ class Connected_ extends State:
   leave: while not packets_.is-empty: release_ packets_.remove-first
 
   root_ -> ClientMachine_: return machine as ClientMachine_
-  is-closing -> bool: return root_.state_.is-closing
+  is-closing -> bool: return root_.is-closing
   is-paused -> bool: return reader_.current is Paused_
 
   read_ -> none:
+    root_.reader = Task.current
     while true:
       packet/Packet? := null
       failure := catch: packet = connection.read
-      // The owner waits for this event.
-      failure = retry-out-of-memory_: received_ (PacketEvent_ packet --failure=failure)
-      if failure or not packet: return
+      // The owner waits for this event. Without it, an acknowledgment would be lost.
+      event-failure/any := null
+      while true:
+        event-failure = retry-out-of-memory_: received_ (PacketEvent_ packet --failure=failure)
+        if not is-memory-error_ event-failure: break
+      if failure or event-failure or not packet: return
 
   /**
   Hands a packet of the reader to the owner.

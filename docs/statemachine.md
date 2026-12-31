@@ -53,6 +53,13 @@ same factor: 0.28 and 0.34 ms for QoS 1, 0.39 and 0.58 ms for connecting again. 
 **Two machines can block each other** if each calls the other one in an event. With one monitor that can't happen. The
 broker only avoids it by a rule: a connection may call the broker, but not the other way round.
 
+**Closing a connection belongs to the change of the state.** So `publish` or `connection-state` can wait for the `close`
+of a slow `Link`. The version with a monitor closes it without holding the monitor.
+
+**A task must react to its cancelation.** The package first waits for the tasks of a state, and then closes what the state
+owns. So `Link.read` must end if its task is canceled, as the links of this library do. With the monitor it's enough if
+`Link.close` ends it.
+
 ## A full heap
 
 A stress test fills the heap again and again, with 20 rounds for each run:
@@ -79,8 +86,9 @@ last ones in `audit-findings`. This branch contains a copy of the latter.
 6. A timer doesn't need a new task if there are no other timers.
 7. `after --background`, for timers that must not keep the program running.
 8. `await` throws in `enter`, `leave` and `failed`, where it would wait forever.
+9. The steps of a change can also be repeated if there isn't even memory for a call.
 
-This makes changing a state slower (2.4 instead of 1.7 µs), and a machine larger (128 instead of 86 bytes).
+This makes changing a state slower (2.8 instead of 1.7 µs), and a machine larger (136 instead of 86 bytes).
 
 Still open: a region can't be removed.
 

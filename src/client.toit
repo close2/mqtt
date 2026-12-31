@@ -53,6 +53,19 @@ class Client:
   dropped-messages_/int := 0
   /** Whether the broker had the session when the client connected the last time. */
   is-resumed_/bool := false
+  /**
+  Whether the broker has lost the session, and $prepare-session_ hasn't completely handled that yet.
+
+  The next CONNACK then says that there is a session, but that is a new one.
+  */
+  is-session-lost_/bool := false
+  /**
+  Whether the client has sent CONNECT, but doesn't know the answer.
+
+  If the broker lost the session, then this CONNECT has created a new one. In that case the next
+    CONNACK doesn't tell us that the subscriptions are missing.
+  */
+  is-session-uncertain_/bool := false
   logger_/log.Logger
   /**
   The operation that was taken from the queue, but isn't in $pending_ yet.
@@ -189,7 +202,7 @@ class Client:
     critical-do --no-respect-deadline:
       state_.close --force=force
       // Closing takes at most as long as the I/O timeout.
-      if not identical Task.current state_.worker: state_.lifetime.wait-done
+      if not state_.is-own-task: state_.lifetime.wait-done
 
   /**
   Accepts a publish, blocking only for bounded admission capacity.
@@ -352,11 +365,14 @@ class Client:
   /** Connects to the broker. Returns the keep-alive interval of this connection. */
   open-session_ connection/PacketConnection_ -> Duration:
     request := connect-packet_
+    was-uncertain := is-session-uncertain_
     ack := handshake_ connection request
+    // If the broker refuses the connection, then it doesn't create a session.
+    if ack.return-code != 0: is-session-uncertain_ = was-uncertain
     keep-alive := accept-connack_ ack
     if request.clean-session and ack.session-present: throw (ProtocolError "unexpected session")
     is-resumed_ = ack.session-present
-    prepare-session_ --had-session=is-resumed_
+    prepare-session_ --had-session=is-resumed_ --is-uncertain=was-uncertain
     return keep-alive
 
   handshake_ connection/PacketConnection_ request/ConnectPacket -> ConnAckPacket:
@@ -364,6 +380,7 @@ class Client:
     failure := catch --unwind=(: it is MqttError):
       with-timeout timeout_:
         prepare-handshake_ request
+        is-session-uncertain_ = true
         connection.write request
         response = connection.read
         while response and response is not ConnAckPacket:
@@ -500,17 +517,28 @@ class Client:
   forget-subscription_ operation/Operation_ -> none:
     packet := operation.packet as SubscribePacket
     filter := packet.topics.first.topic
-    if not identical packet (subscriptions_.get filter): return
+    if not identical packet (subscriptions_.get filter):
+      // A newer request must not go back to this one if it is rejected, too.
+      pending_.do --values: | newer/Operation_ |
+        if identical newer.replaced packet: newer.replaced = operation.replaced
+      if unsent_ and identical unsent_.replaced packet: unsent_.replaced = operation.replaced
+      return
     if operation.replaced: subscriptions_[filter] = operation.replaced
     else: subscriptions_.remove filter
 
-  /** Collects everything that the broker of a new connection doesn't know yet. */
-  prepare-session_ --had-session/bool -> none:
+  /**
+  Collects everything that the broker of a new connection doesn't know yet.
+
+  If $is-uncertain is true, then the session of the broker might be a new one.
+  Can be repeated for the next connection, if it runs out of memory.
+  */
+  prepare-session_ --had-session/bool --is-uncertain/bool -> none:
+    if not had-session: is-session-lost_ = true
     in-flight_ = 0
     resend_.clear
     changing := {}
     pending_.do --values: | operation/Operation_ |
-      if not had-session:
+      if is-session-lost_:
         if operation.packet is PubRelPacket: operation.packet = operation.replaced
         // The new session has no earlier subscriptions either.
         operation.replaced = null
@@ -520,12 +548,18 @@ class Client:
       if packet is UnsubscribePacket: changing.add (packet as UnsubscribePacket).topics.first
       if packet is PublishPacket: (packet as PublishPacket).duplicate = true
       resend_.add operation
-    if had-session: return
-    state_.forget-unreleased
-    subscriptions_.do: | filter/string subscription/SubscribePacket |
-      if changing.contains filter: continue.do
-      packet := SubscribePacket subscription.topics --packet-id=1 --properties=subscription.properties
-      resend_.add (Operation_ packet 0 --internal)
+    if is-session-lost_: state_.forget-unreleased
+    if is-session-lost_ or is-uncertain:
+      // Subscribing again is harmless if the broker still has the subscription.
+      subscriptions_.do: | filter/string subscription/SubscribePacket |
+        if changing.contains filter: continue.do
+        packet := SubscribePacket subscription.topics --packet-id=1 --properties=subscription.properties
+        operation := Operation_ packet 0 --internal
+        // Already now, so that it isn't lost if this connection ends before it is sent.
+        register_ operation
+        resend_.add operation
+    is-session-lost_ = false
+    is-session-uncertain_ = false
 
   /** Handles a $packet of the broker. Returns whether it wrote an answer. */
   handle-packet_ packet/Packet connection/PacketConnection_ keepalive/KeepAlive_ -> bool:
